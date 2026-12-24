@@ -1,6 +1,8 @@
+import pytest
+
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
-from tests.context.conftest import SUBMIT, make_model
+from tests.context.conftest import SUBMIT, RecordingToolcallModel, make_model
 
 
 def test_compact(agent_config):
@@ -19,3 +21,26 @@ def test_compact(agent_config):
     assert agent.serialize()["info"]["context"] == {"start": 9, "n_compactions": 2}
     assert agent.n_calls == 6  # 4 steps + 2 summaries
     assert agent.cost == 6.0
+
+
+@pytest.mark.parametrize(
+    ("raw_response",),
+    [
+        ({"choices": [{"finish_reason": "length"}]},),
+        ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},),
+    ],
+)
+def test_truncated_summary_keeps_tool_history(agent_config, raw_response):
+    class CappedModel(RecordingToolcallModel):
+        def query_text(self, messages: list[dict]) -> dict:
+            reply = super().query_text(messages)
+            reply["extra"]["response"] = raw_response
+            return reply
+
+    model = CappedModel(**make_model([("echo evidence", 950), (SUBMIT, 100)]).config.model_dump())
+    agent = DefaultAgent(model, LocalEnvironment(), **agent_config)
+    assert agent.run("task")["exit_status"] == "Submitted"
+    assert model.queried[1] == model.query_text_inputs[0][:-1]
+    assert agent.serialize()["info"]["context"] == {"start": 2, "n_compactions": 0}
+    assert agent.n_calls == 3
+    assert agent.cost == 3.0
