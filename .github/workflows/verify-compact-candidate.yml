@@ -1,0 +1,61 @@
+name: Verify agent compaction candidate
+on:
+  push:
+    branches: ['verify/compact-candidate']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'po-et/mini-swe-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MSWEA_SILENT_STARTUP: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select unmodified source
+        run: |
+          cp .github/compact-probe.py "$RUNNER_TEMP/probe.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: false
+      - name: Install on isolated runner with Python 3.11
+        run: |
+          uv venv --python 3.11
+          uv pip install -e . pytest pytest-asyncio pre-commit 'litellm==1.115.0' 'openai==3.76.1'
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Inspect actual LiteLLM chat and Responses request bodies
+        run: python "$RUNNER_TEMP/probe.py" fixed
+      - name: Regression on original compactor
+        run: |
+          test "$(git rev-parse 'HEAD^{tree}')" = "2b17d2b4e4117a6339735dd99ad5f18a7c374df2"
+          file=src/minisweagent/context/compact.py
+          git show "HEAD^:$file" > "$file"
+          trap 'git show "HEAD:$file" > "$file"' EXIT
+          git diff --quiet HEAD^ -- "$file"
+          set -o pipefail
+          result=0
+          python -m pytest tests/context/test_compact.py -k truncated_summary -v --tb=short | tee "$RUNNER_TEMP/base.log" || result=$?
+          test "$result" = 1
+          grep -F '2 failed' "$RUNNER_TEMP/base.log"
+          grep -F 'assert model.queried[1] ==' "$RUNNER_TEMP/base.log"
+      - name: Test candidate context handling
+        if: always() && !cancelled()
+        run: |
+          git diff --exit-code
+          test "$(git rev-parse 'HEAD^{tree}')" = "2b17d2b4e4117a6339735dd99ad5f18a7c374df2"
+          python -m pytest tests/context -v --tb=short
+      - name: Project pre-commit checks on both changed paths
+        if: always() && !cancelled()
+        run: |
+          pre-commit install
+          pre-commit run --files tests/context/test_compact.py src/minisweagent/context/compact.py --show-diff-on-failure
+          git diff --exit-code
