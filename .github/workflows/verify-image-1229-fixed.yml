@@ -1,0 +1,72 @@
+name: Check SWE-bench image selection image-1229-fixed
+on:
+  push:
+    branches: ['verify/image-1229-fixed']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'po-et/mini-swe-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MSWEA_SILENT_STARTUP: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select exact candidate
+        run: |
+          cp .github/image-probe.py "$RUNNER_TEMP/probe.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: false
+      - name: Install on isolated runner with Python 3.11
+        run: |
+          uv venv --python 3.11
+          uv pip install -e . pytest pytest-asyncio pre-commit 'litellm==1.115.0' 'openai==3.76.1'
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Run the public single and batch CLIs on isolated Docker instances
+        env:
+          MSWEA_CONFIGURED: 'true'
+          HF_DATASETS_OFFLINE: '1'
+          HF_HUB_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          docker pull alpine:3.21
+          docker pull busybox:1.37
+          python "$RUNNER_TEMP/probe.py" fixed
+      - name: Confirm regression on original production files
+        if: always() && !cancelled()
+        run: |
+          test "$(git rev-parse 'HEAD^{tree}')" = "9f882bde630ad06e462d7bb3022b2e9db0e9e24a"
+          for file in src/minisweagent/environments/__init__.py src/minisweagent/run/benchmarks/swebench.py; do
+            git show "HEAD^:$file" > "$file"
+          done
+          git diff --quiet HEAD^ -- src
+          result=0
+          set -o pipefail
+          python -m pytest tests/run/test_swebench.py::test_get_sb_environment_does_not_mutate_shared_config -v --tb=short | tee "$RUNNER_TEMP/orig.log" || result=$?
+          for file in src/minisweagent/environments/__init__.py src/minisweagent/run/benchmarks/swebench.py; do
+            git show "HEAD:$file" > "$file"
+          done
+          git diff --exit-code
+          test "$result" = 1
+          grep -F '4 failed, 2 passed' "$RUNNER_TEMP/orig.log"
+      - name: Run the benchmark and factory checks on the candidate
+        if: always() && !cancelled()
+        run: |
+          git diff --exit-code
+          python -m pytest tests/run/test_swebench.py tests/run/test_swebench_single.py tests/run/test_swesmith.py -m 'not slow' -v --tb=short
+      - name: Pre-commit hooks on all changed paths
+        if: always() && !cancelled()
+        run: |
+          pre-commit install
+          pre-commit run --files src/minisweagent/environments/__init__.py src/minisweagent/run/benchmarks/swebench.py tests/run/test_swebench.py --show-diff-on-failure
+          git diff --exit-code
