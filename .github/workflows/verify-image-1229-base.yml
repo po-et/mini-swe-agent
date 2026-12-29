@@ -1,0 +1,44 @@
+name: Check SWE-bench image selection image-1229-base
+on:
+  push:
+    branches: ['verify/image-1229-base']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'po-et/mini-swe-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MSWEA_SILENT_STARTUP: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select unmodified source
+        run: |
+          cp .github/image-probe.py "$RUNNER_TEMP/probe.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: false
+      - name: Install on isolated runner with Python 3.11
+        run: |
+          uv venv --python 3.11
+          uv pip install -e . pytest pytest-asyncio pre-commit 'litellm==1.115.0' 'openai==3.76.1'
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Run the public single and batch CLIs on isolated Docker instances
+        env:
+          MSWEA_CONFIGURED: 'true'
+          HF_DATASETS_OFFLINE: '1'
+          HF_HUB_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          docker pull alpine:3.21
+          docker pull busybox:1.37
+          python "$RUNNER_TEMP/probe.py" base
