@@ -1,0 +1,75 @@
+name: Check ProgramBench backend validation pb-1231-guard
+on:
+  push:
+    branches: ['verify/pb-1231-guard']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'po-et/mini-swe-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MSWEA_SILENT_STARTUP: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select exact source
+        run: |
+          cp .github/pb-probe.py "$RUNNER_TEMP/probe.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: false
+      - name: Install on isolated runner with Python 3.11
+        run: |
+          uv venv --python 3.11
+          uv pip install -e . pytest pytest-asyncio pre-commit 'litellm==1.115.0' 'openai==3.76.1' 'programbench==1.2.5'
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check CLI exit status and workspace on a Docker-free PATH
+        env:
+          MSWEA_CONFIGURED: 'true'
+          HF_DATASETS_OFFLINE: '1'
+          HF_HUB_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          NO_COLOR: '1'
+        run: python "$RUNNER_TEMP/probe.py" after
+      - name: Verify the new assertion fails on the unmodified runner
+        if: always() && !cancelled()
+        env:
+          MSWEA_CONFIGURED: 'true'
+          NO_COLOR: '1'
+        run: |
+          file=src/minisweagent/run/benchmarks/programbench.py
+          test "$(git rev-parse HEAD)" = "eaeae0526c6e416237e36d67c5b4506913768671"
+          git show HEAD^:"$file" > "$file"
+          set -o pipefail
+          rc=0
+          PATH="$PWD/.venv/bin" python -m pytest tests/run/test_programbench.py -k 'rejects_singularity' -v --tb=short | tee "$RUNNER_TEMP/pre.log" || rc=$?
+          git show HEAD:"$file" > "$file"
+          git diff --exit-code
+          test "$rc" = 1
+          grep -F 'assert 0 == 2' "$RUNNER_TEMP/pre.log"
+      - name: Test ProgramBench including a real Docker archive
+        if: always() && !cancelled()
+        env:
+          MSWEA_CONFIGURED: 'true'
+          NO_COLOR: '1'
+        run: |
+          set -o pipefail
+          git diff --exit-code
+          python -m pytest tests/run/test_programbench.py -k 'not end_to_end_real_docker and not skip_existing_real_docker and not network_none_has_no_internet' -v --tb=short | tee "$RUNNER_TEMP/check.log"
+          grep -F 'test_copy_submission_real_container PASSED' "$RUNNER_TEMP/check.log"
+          grep -F 'test_programbench_rejects_singularity_before_starting_work PASSED' "$RUNNER_TEMP/check.log"
+      - name: Verify pre-commit with the touched files
+        if: always() && !cancelled()
+        run: |
+          pre-commit install
+          pre-commit run --files src/minisweagent/run/benchmarks/programbench.py tests/run/test_programbench.py docs/usage/programbench.md --show-diff-on-failure
+          git diff --exit-code
